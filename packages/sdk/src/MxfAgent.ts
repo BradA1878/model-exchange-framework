@@ -1287,6 +1287,20 @@ export class MxfAgent extends MxfClient {
                 this.modelLogger.debug(
                     `Iteration ${iteration}: no tool calls. Waiting for the agent to act or call task_complete.`
                 );
+                // A turn with no text and no tool call leaves the next context identical
+                // to this one plus the model's own empty message, and a model that
+                // produced one produced eight in a row (Sentinel, 2026-09-24: a rejected
+                // tool call, then eight empty turns of about 21k input tokens each).
+                // Say so. Bare mode adds no framework-authored text, so it gets nothing.
+                if (!bare && responseText.trim().length === 0) {
+                    await this.memoryManager.addConversationMessage({
+                        role: 'user',
+                        content: 'Your last response contained no text and no tool call. ' +
+                            'Call a tool, or call task_complete if the task is done.',
+                        metadata: { emptyTurnNotice: true }
+                    });
+                    if (!isCurrent()) return '';
+                }
             }
         }
 

@@ -252,6 +252,30 @@ bun run docker:logs mxf-server
    });
    ```
 
+### Agent Loops Without Acting
+
+**Symptoms:**
+- Consecutive LLM turns with no text and no tool call
+- Input tokens growing by a few tokens per turn until `maxIterations` is reached
+- The task fails with "reached the N-iteration limit without calling task_complete"
+
+**What the framework does:**
+
+In the default prompt mode, a turn with no text and no tool call is followed by a
+user message: "Your last response contained no text and no tool call. Call a tool,
+or call task_complete if the task is done." Bare mode adds nothing. A task still
+completes only when the agent calls `task_complete`; the framework never completes
+a task from text or from silence.
+
+**Unknown tool names:**
+
+A call to a name no registered tool carries is rejected as `Unknown tool '<name>': a
+tool by that name does not exist for agent '<id>' in channel '<channel>'.`, followed
+by the closest tools the agent can call and, when it can call `task_complete`,
+"Call task_complete to finish the task." A registered tool the credential does not
+grant is still rejected as "not authorized", so a model can tell a misspelled name
+from a forbidden tool.
+
 ---
 
 ## Memory Issues

@@ -408,3 +408,78 @@ describe('McpSocketExecutor execution authorization', () => {
         expect(mockHandler).toHaveBeenCalledTimes(1);
     });
 });
+
+describe('McpSocketExecutor unknown tool names', () => {
+    // Sentinel, 2026-09-24: GLM emitted calls named `cluster`, `agent` and `AI`
+    // carrying task_complete's payload. Each was rejected as "not authorized",
+    // which reads as "exists but forbidden", and the model never learned the
+    // name was wrong. The registry decides whether a name exists; the policy
+    // decides only whether an existing tool may be used.
+    const executor = McpSocketExecutor.getInstance();
+
+    beforeEach(() => {
+        jest.clearAllMocks();
+        mockHybridRegistry = null;
+        mockHandler.mockResolvedValue({ content: { type: 'text', data: 'ok' } });
+        context.authorization = { keyId: 'key-1', allowedTools: ['task_complete', 'agent_list'] };
+        mockGetChannelAllowedTools.mockReturnValue([]);
+        mockListTools.mockReturnValue(of([
+            makeTool('task_complete'),
+            makeTool('agent_list'),
+            makeTool('dangerous_tool')
+        ]));
+    });
+
+    it('reports a misspelled name as unknown, names the closest callable tool, and points to task_complete', async () => {
+        await expect(firstValueFrom(
+            executor.executeTool('task_compete', {}, context)
+        )).rejects.toThrow(
+            "Unknown tool 'task_compete': a tool by that name does not exist for agent 'agent-1' in channel 'channel-1'. " +
+            'Closest available tools: task_complete. Call task_complete to finish the task.'
+        );
+        expect(mockHandler).not.toHaveBeenCalled();
+    });
+
+    it('suggests tools that share a name segment with the garbled name', async () => {
+        await expect(firstValueFrom(
+            executor.executeTool('agent', {}, context)
+        )).rejects.toThrow('Closest available tools: agent_list.');
+    });
+
+    it('does not invent suggestions for a name unlike any callable tool', async () => {
+        const failure = await firstValueFrom(executor.executeTool('cluster', {}, context)).catch((error: Error) => error);
+        expect(failure).toBeInstanceOf(Error);
+        expect((failure as Error).message).toBe(
+            "Unknown tool 'cluster': a tool by that name does not exist for agent 'agent-1' in channel 'channel-1'. " +
+            'Call task_complete to finish the task.'
+        );
+        expect((failure as Error).message).not.toContain('not authorized');
+    });
+
+    it('suggests only tools the credential and channel policy allow, and drops the task_complete pointer when it is not callable', async () => {
+        context.authorization.allowedTools = ['dangerous_tool'];
+
+        const failure = await firstValueFrom(executor.executeTool('task_compete', {}, context)).catch((error: Error) => error);
+        expect((failure as Error).message).toBe(
+            "Unknown tool 'task_compete': a tool by that name does not exist for agent 'agent-1' in channel 'channel-1'."
+        );
+    });
+
+    it('keeps "not authorized" for a registered tool the credential does not grant', async () => {
+        await expect(firstValueFrom(
+            executor.executeTool('dangerous_tool', {}, context)
+        )).rejects.toThrow("Tool 'dangerous_tool' is not authorized for agent 'agent-1'");
+        expect(mockHandler).not.toHaveBeenCalled();
+    });
+
+    it('treats a raw external name the hybrid registry resolves as a registered tool', async () => {
+        const canonicalName = 'channel-1:server__fetch_news';
+        mockHybridRegistry = {
+            resolveToolForChannel: jest.fn(() => ({ ...makeTool(canonicalName), externalToolName: 'fetch_news' }))
+        };
+
+        await expect(firstValueFrom(
+            executor.executeTool('fetch_news', {}, context)
+        )).rejects.toThrow("Tool 'fetch_news' is not authorized for agent 'agent-1'");
+    });
+});

@@ -52,7 +52,9 @@ before starting a new one.
 
 Native tool calls continue the turn. A response without tools is recorded as an
 assistant message and ends it; it is not broadcast. Hitting `maxIterations` emits
-`ITERATION_LIMIT`, with no task failure or extra history entry. Assigned tasks do
+`ITERATION_LIMIT`, with no task failure or extra history entry. A bare task agent
+whose turn has no text and no tool call gets no framework notice either; the
+default prompt mode adds one. Assigned tasks do
 not start message turns; `disableTaskHandling: true` also disables the base
 client's automatic task handling. Disabling the circuit breaker disables both
 tracking and intervention; the iteration limit still bounds the turn.

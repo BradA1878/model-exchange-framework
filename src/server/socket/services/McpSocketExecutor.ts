@@ -43,14 +43,17 @@ import { normalizeOrparParameters } from '@mxf-dev/core/utils/ParameterNormalize
 import { McpService } from './McpService';
 import { ToolExecutionPersistenceService } from '../../services/ToolExecutionPersistenceService';
 import {
+    getToolAuthorizationNames,
     isAllowedByAgentPolicy,
     isAllowedByChannelPolicy,
     isPrivilegedHostToolEnabled,
     isPrivilegedNetworkToolEnabled,
+    isToolCallable,
     UNSAFE_HOST_TOOLS_ENV,
     UNSAFE_NETWORK_TOOLS_ENV,
     ToolAuthorizationError
 } from './ToolAuthorizationPolicy';
+import { suggestToolNames } from './ToolNameSuggestions';
 
 /** Cancellation settles the request; tool handlers may still have side effects. */
 class ToolExecutionCancelledError extends Error {}
@@ -425,9 +428,9 @@ export class McpSocketExecutor {
             }
 
             if (!isAllowedByAgentPolicy(acceptedNames, credentialPolicy.allowedTools)) {
-                return throwError(() => new ToolAuthorizationError(
-                    `Tool '${toolName}' is not authorized for agent '${context.agentId}'`
-                ));
+                return this.rejectUnauthorizedTool(
+                    toolName, acceptedNames, Boolean(resolvedExternal), context, credentialPolicy.allowedTools
+                );
             }
 
             if (!isPrivilegedHostToolEnabled(acceptedNames, resolvedExternal, context.agentId)) {
@@ -560,6 +563,54 @@ export class McpSocketExecutor {
         }
     }
     
+    /**
+     * Reject a call the credential's allowlist does not cover.
+     *
+     * A name the registry does not know is not an authorization decision.
+     * "not authorized" reads as "this tool exists but you may not use it", and a
+     * model that garbled task_complete into `cluster` (Sentinel, 2026-09-24) kept
+     * that reading through eight empty turns and an iteration limit. An unknown
+     * name is reported as unknown, with the closest tools the agent can call and,
+     * when it can call task_complete, the way to finish. A registered tool the
+     * credential does not grant keeps the authorization message.
+     */
+    private rejectUnauthorizedTool(
+        toolName: string,
+        acceptedNames: ReadonlySet<string>,
+        registeredExternally: boolean,
+        context: McpToolHandlerContext,
+        allowedTools: readonly string[] | undefined
+    ): Observable<never> {
+        const agentId = context.agentId as string;
+        const channelId = context.channelId as string;
+        const denied = (): Error => new ToolAuthorizationError(
+            `Tool '${toolName}' is not authorized for agent '${agentId}'`
+        );
+        if (registeredExternally) return throwError(denied);
+        return McpToolRegistry.getInstance().listToolsForChannel(channelId, undefined, agentId).pipe(
+            mergeMap(tools => {
+                const registered = tools.some(tool =>
+                    [...getToolAuthorizationNames(tool)].some(name => acceptedNames.has(name))
+                );
+                if (registered) return throwError(denied);
+                // The callable list is guidance for the model, so a channel policy
+                // that is not loaded yet narrows nothing here; execution itself
+                // still fails closed on it. Names are the ones discovery exposes.
+                const channelPolicy = McpService.getInstance().getChannelAllowedTools(channelId);
+                const callable = tools
+                    .filter(tool => isToolCallable(tool, allowedTools, channelPolicy, agentId))
+                    .map(tool => tool.name);
+                const suggestions = suggestToolNames(toolName, callable);
+                // "does not exist" is what the REST controller maps to 404.
+                const message =
+                    `Unknown tool '${toolName}': a tool by that name does not exist for agent '${agentId}' in channel '${channelId}'.` +
+                    (suggestions.length > 0 ? ` Closest available tools: ${suggestions.join(', ')}.` : '') +
+                    (callable.includes('task_complete') ? ' Call task_complete to finish the task.' : '');
+                return throwError(() => new Error(message));
+            })
+        );
+    }
+
     /**
      * Own one admitted operation through its audit writes and terminal outcome.
      * Rejections above this boundary never create an execution record.

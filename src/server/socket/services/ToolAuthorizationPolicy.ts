@@ -235,3 +235,23 @@ export const isAllowedByChannelPolicy = (
 
     return allowedTools.some(name => toolNames.has(name));
 };
+
+/**
+ * Whether an agent may call a registered tool: the credential's allowlist, the
+ * channel's allowlist, and the operator opt-ins for privileged host and network
+ * tools. Discovery filters the tool list with this test, and the executor uses
+ * the same test to name the tools an agent may have meant, so a suggestion
+ * never names a tool the agent could not discover.
+ */
+export const isToolCallable = (
+    tool: ToolAuthorizationDescriptor & PrivilegedHostToolDescriptor,
+    allowedTools: readonly string[] | undefined,
+    channelPolicy: readonly string[] | undefined,
+    agentId: string
+): boolean => {
+    const names = getToolAuthorizationNames(tool);
+    return isAllowedByAgentPolicy(names, allowedTools) &&
+        isAllowedByChannelPolicy(names, channelPolicy) &&
+        isPrivilegedHostToolEnabled(names, tool, agentId) &&
+        isPrivilegedNetworkToolEnabled(names);
+};

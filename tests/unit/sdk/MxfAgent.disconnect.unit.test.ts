@@ -1077,3 +1077,78 @@ describe('MxfAgent framework-mode tool results', () => {
         await agent.disconnect();
     });
 });
+
+describe('MxfAgent empty turns in the task loop', () => {
+    // Sentinel, 2026-09-24: after a rejected tool call, feed-watcher produced eight
+    // consecutive turns with no text and no tool call. Nothing was added to the
+    // conversation, so each turn saw the same context plus its own empty message.
+    const empty = { content: [], model: 'test-model' };
+    const completion = {
+        content: [{ type: 'tool_use', id: 'finish-call', name: 'task_complete', input: { summary: 'Done' } }],
+        model: 'test-model'
+    };
+    const notices = (): number => mockAddConversationMessage.mock.calls
+        .map(call => call[0] as { role: string; content: string })
+        .filter(message => message.role === 'user' && message.content.includes('no text and no tool call')).length;
+
+    beforeEach(() => {
+        jest.clearAllMocks();
+        (EventBus.client as unknown as { _reset: () => void })._reset();
+        (EventBus.client.isRegisteredSocketConnected as jest.Mock).mockReturnValue(true);
+        mockAddConversationMessage.mockResolvedValue(undefined);
+    });
+
+    it('tells the model that a turn with no text and no tool call did nothing', async () => {
+        const agent = new MxfAgent({ ...CONFIG });
+        mockSendWithContextStreaming.mockResolvedValueOnce(empty).mockResolvedValueOnce(empty).mockResolvedValueOnce(completion);
+        jest.spyOn(agent, 'executeTool').mockResolvedValue({ status: 'task_completed', taskId: 'task-6', message: 'Done' });
+
+        await expect(agent.getTaskExecutionManager().executeTask({
+            taskId: 'task-6', fromAgentId: 'requester', toAgentId: 'test-agent',
+            title: 'Review', description: 'Review the feeds', content: 'Review the feeds'
+        })).resolves.toBeDefined();
+
+        expect(mockSendWithContextStreaming).toHaveBeenCalledTimes(3);
+        expect(notices()).toBe(2);
+        const stored = mockAddConversationMessage.mock.calls.map(call => call[0] as { role: string; content: string });
+        const firstEmpty = stored.findIndex(message => message.role === 'assistant' && message.content === '');
+        expect(firstEmpty).toBeGreaterThan(-1);
+        expect(stored[firstEmpty + 1]).toMatchObject({
+            role: 'user',
+            content: 'Your last response contained no text and no tool call. Call a tool, or call task_complete if the task is done.'
+        });
+        expect(mockLoggerError).not.toHaveBeenCalled();
+        await agent.disconnect();
+    });
+
+    it('adds nothing after an empty turn in bare mode', async () => {
+        const agent = new MxfAgent({ ...CONFIG, promptMode: 'bare', agentConfigPrompt: 'Review feeds.' });
+        mockSendWithContextStreaming.mockResolvedValueOnce(empty).mockResolvedValueOnce(completion);
+        jest.spyOn(agent, 'executeTool').mockResolvedValue({ status: 'task_completed', taskId: 'task-7', message: 'Done' });
+
+        await expect(agent.getTaskExecutionManager().executeTask({
+            taskId: 'task-7', fromAgentId: 'requester', toAgentId: 'test-agent',
+            title: 'Review', description: 'Review the feeds', content: 'Review the feeds'
+        })).resolves.toBeDefined();
+
+        expect(mockSendWithContextStreaming).toHaveBeenCalledTimes(2);
+        expect(notices()).toBe(0);
+        await agent.disconnect();
+    });
+
+    it('leaves a text-only turn alone', async () => {
+        const agent = new MxfAgent({ ...CONFIG });
+        mockSendWithContextStreaming
+            .mockResolvedValueOnce({ content: [{ type: 'text', text: 'Checking the feeds first.' }], model: 'test-model' })
+            .mockResolvedValueOnce(completion);
+        jest.spyOn(agent, 'executeTool').mockResolvedValue({ status: 'task_completed', taskId: 'task-8', message: 'Done' });
+
+        await agent.getTaskExecutionManager().executeTask({
+            taskId: 'task-8', fromAgentId: 'requester', toAgentId: 'test-agent',
+            title: 'Review', description: 'Review the feeds', content: 'Review the feeds'
+        });
+
+        expect(notices()).toBe(0);
+        await agent.disconnect();
+    });
+});

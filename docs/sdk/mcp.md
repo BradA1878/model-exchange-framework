@@ -390,6 +390,14 @@ const emailTool = {
 The public agent API exposes the tools authorized for that exact agent and channel.
 It does not expose direct MCP resource reads.
 
+Calling a name that no registered tool carries fails with `Unknown tool '<name>': a
+tool by that name does not exist for agent '<id>' in channel '<channel>'.`, followed
+by the closest tools the agent can call and, when `task_complete` is among them, a
+reminder to call it. The suggestions come from the same list discovery returns. A
+registered tool the credential or channel policy does not grant is rejected as not
+authorized instead; the two messages are distinct on purpose, so a model can tell a
+misspelled name from a forbidden tool.
+
 ```typescript
 const tools = await agent.listTools();
 

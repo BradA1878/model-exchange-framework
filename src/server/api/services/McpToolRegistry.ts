@@ -30,11 +30,7 @@ import { map, mergeMap, catchError, switchMap } from 'rxjs/operators';
 import { createStrictValidator } from '@mxf-dev/core/utils/validation';
 import { Logger } from '@mxf-dev/core/utils/Logger';
 import {
-    getToolAuthorizationNames,
-    isAllowedByAgentPolicy,
-    isAllowedByChannelPolicy,
-    isPrivilegedHostToolEnabled,
-    isPrivilegedNetworkToolEnabled,
+    isToolCallable,
     type PrivilegedHostToolDescriptor
 } from '../../socket/services/ToolAuthorizationPolicy';
 import { McpToolDefinition, McpToolHandlerContext, McpToolHandlerResult } from '@mxf-dev/core/protocols/mcp/McpServerTypes';
@@ -472,13 +468,9 @@ export class McpToolRegistry {
                         if (channelPolicy === undefined) {
                             throw new Error(`Tool policy for channel '${payload.channelId}' has not been loaded`);
                         }
-                        return tools.filter(tool => {
-                            const names = getToolAuthorizationNames(tool);
-                            return isAllowedByAgentPolicy(names, authorization.allowedTools) &&
-                                isAllowedByChannelPolicy(names, channelPolicy) &&
-                                isPrivilegedHostToolEnabled(names, tool, payload.agentId) &&
-                                isPrivilegedNetworkToolEnabled(names);
-                        });
+                        return tools.filter(tool =>
+                            isToolCallable(tool, authorization.allowedTools, channelPolicy, payload.agentId)
+                        );
                     })
                 ).subscribe({
                     next: (authorizedTools) => {
