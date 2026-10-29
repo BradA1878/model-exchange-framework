@@ -47,6 +47,7 @@ import { MxfTaskExecutionManager, TaskExecutionCallbacks } from './managers/MxfT
 import { MxfMcpClientManager } from './managers/MxfMcpClientManager.js';
 import { MxfContextBuilder } from './services/MxfContextBuilder.js';
 import { TaskHelper } from './services/internal/TaskHelper.js';
+import { ToolCallFailedError } from './handlers/McpToolHandlers.js';
 import { MxfMessageAggregator } from '@mxf-dev/core/services/MxfMessageAggregator';
 import { ReasoningToolParser } from '@mxf-dev/core/services/ReasoningToolParser';
 
@@ -110,6 +111,17 @@ import { Subscription } from 'rxjs';
 import { UserInputEvents } from '@mxf-dev/core/events/event-definitions/UserInputEvents';
 import { ReactiveCompactionService } from './services/ReactiveCompactionService.js';
 import { loadPromptCompactionConfig } from '@mxf-dev/core/config/PromptCompactionConfig';
+
+/**
+ * An error's message cut to its first line, for a log line. A rejected tool
+ * input's message is hundreds of lines (the tool's schema and the input as
+ * received); its first line names the tool and the first errors.
+ */
+const firstLineOf = (error: unknown): string => {
+    const message = error instanceof Error ? error.message : String(error);
+    const lines = message.split('\n');
+    return lines.length === 1 ? message : `${lines[0]} (+${lines.length - 1} lines)`;
+};
 
 // Define a minimal ControlLoopStateEnum if needed
 export enum ControlLoopStateEnum {
@@ -183,8 +195,8 @@ export class MxfAgent extends MxfClient {
     private recentToolCalls: Array<{toolName: string, timestamp: number, iteration: number, paramsHash: string}> = [];
     private stuckLoopDetections: number = 0;
     private readonly CIRCUIT_BREAKER_WINDOW_MS = 30000; // 30 seconds (increased from 10s to catch slower loops)
-    private readonly MAX_SAME_TOOL_CALLS = 3; // Max calls to same tool in window
-    private readonly MAX_CONSECUTIVE_SAME_TOOL = 3; // Max consecutive calls to same tool across iterations
+    private readonly MAX_SAME_TOOL_CALLS = 3; // Max runs of one call (same tool, same params) in the window
+    private readonly MAX_CONSECUTIVE_SAME_TOOL = 3; // Max consecutive runs of one call (same tool, same params)
     private readonly MAX_CONSECUTIVE_SAME_TOOL_WITH_DIFFERENT_PARAMS = 15; // Allow more if params are different (e.g., multiple API calls, creating multiple tasks)
 
     // Default MXF tools that legitimately need multiple consecutive calls (exempt from strict loop detection)
@@ -282,6 +294,11 @@ export class MxfAgent extends MxfClient {
                 // still drains. Keep the new turn reserved until that owner exits.
                 if (this.responseDrain) await this.responseDrain;
                 if (!this.messageActivations.isCurrent(activation)) return;
+                // Each activation is its own turn, bounded by maxIterations, so it
+                // starts with a fresh circuit breaker the way a new task does. Only a
+                // task used to reset it, so a call an agent makes once per activation
+                // was refused from the third activation on, however far apart.
+                this.resetCircuitBreaker();
                 await this.generateResponse(undefined, undefined, undefined, activation);
             },
             (error, activation) => {
@@ -1453,44 +1470,55 @@ export class MxfAgent extends MxfClient {
                 continue;
             }
 
-            // Track tool call for circuit breaker pattern (include params for better stuck detection)
+            // Circuit breaker: refuse a call that repeats itself, before it runs.
+            // Only calls that run are recorded.
             if (this.modelConfig.circuitBreakerEnabled !== false) {
-                this.trackToolCall(toolCall.name, iteration, toolCall.input);
-            }
+                const paramsHash = toolCall.input ? this.hashToolParams(toolCall.input) : 'no-params';
+                const block = this.findStuckLoop(toolCall.name, paramsHash, messageDriven);
+                if (block) {
+                    this.stuckLoopDetections++;
+                    const stats = this.getCircuitBreakerStats();
+                    this.modelLogger.error(
+                        `CIRCUIT BREAKER ACTIVATED: blocked ${toolCall.name} because ${block.reason} ` +
+                        `(detection #${this.stuckLoopDetections}). Recent calls: ${JSON.stringify(stats.toolCallFrequency)}`
+                    );
 
-            // Check for stuck behavior before executing
-            if (this.modelConfig.circuitBreakerEnabled !== false && this.checkForStuckBehavior()) {
-                const stats = this.getCircuitBreakerStats();
-                this.modelLogger.error(
-                    `CIRCUIT BREAKER ACTIVATED: Preventing tool execution due to stuck behavior. ` +
-                    `Recent calls: ${JSON.stringify(stats.toolCallFrequency)}`
-                );
-                
-                // DEFERRED: Add system intervention AFTER tool results to maintain conversation structure
-                deferredFeedbackMessages.push({
-                    role: 'user',
-                    content: `SYSTEM INTERVENTION: You are stuck in a loop calling the same tool repeatedly (${toolCall.name}). This tool call has been BLOCKED.
+                    // Point the model at task_complete only when it can finish the task:
+                    // a contributor to a multi-agent task is told not to call it, and an
+                    // allowedTools list can leave it out.
+                    const canCompleteTask = !messageDriven &&
+                        availableTools.some(tool => tool.name === 'task_complete') &&
+                        TaskHelpers.isCurrentTaskCompletionAgent(
+                            { agentId: this.agentId, currentTask: this.currentTask ?? undefined },
+                            this.modelLogger
+                        );
 
-REQUIRED ACTIONS:
-1. STOP calling ${toolCall.name} immediately 
-2. Try a completely different approach or tool
-3. If your task is complete, call task_complete
-4. If you're waiting for a response, wait patiently instead of resending
+                    // DEFERRED: Add system intervention AFTER tool results to maintain conversation structure.
+                    // It names the one call that is blocked and what is not. It used to say
+                    // "call task_complete" while task_complete was blocked too.
+                    deferredFeedbackMessages.push({
+                        role: 'user',
+                        content:
+                            `SYSTEM INTERVENTION: the circuit breaker blocked your call to ${toolCall.name} because ${block.reason}. ` +
+                            `The call was not run, and repeating it will be blocked too. ${block.remedy}` +
+                            (canCompleteTask ? ' If the task is done, call task_complete: the circuit breaker never blocks it.' : '')
+                    });
 
-This iteration has been skipped. Choose a different action or complete the task.`
-                });
-                
-                // Create an error result for this tool call to maintain pairing
-                const errorResult: McpToolResultContent = {
-                    type: McpContentType.TOOL_RESULT,
-                    tool_use_id: toolCall.id,
-                    content: {
-                        type: McpContentType.TEXT,
-                        text: 'Tool execution blocked by circuit breaker due to stuck behavior'
-                    } as McpTextContent
-                };
-                allToolResults.push(errorResult);
-                continue; // Skip to next tool call
+                    // Create an error result for this tool call to maintain pairing. Bare mode
+                    // carries no framework guidance, so its result says only what happened.
+                    const blockedText = `Tool call blocked by circuit breaker: ${toolCall.name} was not run because ${block.reason}.`;
+                    const errorResult: McpToolResultContent = {
+                        type: McpContentType.TOOL_RESULT,
+                        tool_use_id: toolCall.id,
+                        content: {
+                            type: McpContentType.TEXT,
+                            text: bare ? blockedText : `${blockedText} ${block.remedy}`
+                        } as McpTextContent
+                    };
+                    allToolResults.push(errorResult);
+                    continue; // Skip to next tool call
+                }
+                this.recordToolCall(toolCall.name, iteration, paramsHash);
             }
 
             // Guard: catch tool calls with missing required parameters before sending to server.
@@ -1663,8 +1691,14 @@ This iteration has been skipped. Choose a different action or complete the task.
                 if (!isCurrent()) return { taskComplete: false, toolResults: [] };
                 if (!this.taskExecutionManager.hasActiveTask()) {
                     this.modelLogger.debug(`Tool execution skipped (task canceled): ${toolCall.name}`);
+                } else if (error instanceof ToolCallFailedError) {
+                    // The server answered with the failure and logged it; the model gets
+                    // the whole error and another turn. One line, at warn.
+                    this.modelLogger.warn(`Tool execution failed for ${toolCall.name}: ${firstLineOf(error)}`);
                 } else {
-                    this.modelLogger.error(`❌ Tool execution failed: ${error}`);
+                    // Only this client saw the failure (a timeout, a call it could not
+                    // send), so no server line records it: one line, at error.
+                    this.modelLogger.error(`Tool execution failed for ${toolCall.name}: ${firstLineOf(error)}`);
                 }
 
                 // Create error result to maintain tool_call/tool_result pairing
@@ -1926,10 +1960,11 @@ This iteration has been skipped. Choose a different action or complete the task.
             return result;
             
         } catch (error) {
+            // The caller gets the error and logs it: the task loop writes one line and
+            // hands the error to the model. Logging it here too, at error level, wrote
+            // every failed call twice, each copy with the whole message.
             if (!this.taskExecutionManager.hasActiveTask()) {
                 this.logger.debug(`Tool execution skipped (task canceled): ${toolName}`);
-            } else {
-                this.logger.error(`Tool execution failed for ${toolName}: ${error}`);
             }
 
             // Do NOT add an assistant message here — the caller (handleToolExecutionWithHelpers)
@@ -2434,30 +2469,29 @@ This iteration has been skipped. Choose a different action or complete the task.
     }
 
     /**
-     * Track tool call for circuit breaker pattern
+     * Record a call the circuit breaker let through.
+     *
+     * A refused call is not recorded: it did not run. Recording it kept the
+     * window full after the agent had stopped repeating itself, and an agent
+     * retrying a refused call every few seconds never got out.
      */
-    private trackToolCall(toolName: string, iteration: number, params?: any): void {
+    private recordToolCall(toolName: string, iteration: number, paramsHash: string): void {
         const timestamp = Date.now();
-        const paramsHash = params ? this.hashToolParams(params) : 'no-params';
         this.recentToolCalls.push({ toolName, timestamp, iteration, paramsHash });
-        
-        // Track consecutive calls to same tool
+
+        // Track consecutive calls to same tool, and whether the params are the same too
         if (this.lastToolName === toolName) {
             this.consecutiveSameToolCount++;
-            // Also track if params are the same
-            if (this.lastToolParamsHash === paramsHash) {
-                this.consecutiveSameParamsCount++;
-            } else {
-                this.consecutiveSameParamsCount = 1;
-            }
+            this.consecutiveSameParamsCount = this.lastToolParamsHash === paramsHash
+                ? this.consecutiveSameParamsCount + 1
+                : 1;
         } else {
             this.lastToolName = toolName;
             this.consecutiveSameToolCount = 1;
             this.consecutiveSameParamsCount = 1;
         }
-        
         this.lastToolParamsHash = paramsHash;
-        
+
         // Clean up old entries outside the window
         this.recentToolCalls = this.recentToolCalls.filter(
             call => timestamp - call.timestamp <= this.CIRCUIT_BREAKER_WINDOW_MS
@@ -2465,74 +2499,76 @@ This iteration has been skipped. Choose a different action or complete the task.
     }
 
     /**
-     * Check for stuck behavior using circuit breaker pattern
+     * Decide, before a call runs, whether the circuit breaker refuses it.
+     *
+     * Every check is about this call — its tool and its arguments — counted
+     * against the calls that ran. The window check used to refuse every call
+     * while any tool+arguments pair was over the limit, so three identical
+     * calls to one tool blocked all tools for 30 s.
+     *
+     * In task mode task_complete is never refused. It is the only way a task
+     * ends cleanly, and refusing it turned a loop that had already stopped into
+     * a failed task (Sentinel, 2026-10-12 and 10-13: runs that had finished their
+     * work ended at the iteration limit with up to 517,608 input tokens). In
+     * message mode it ends nothing and is checked like any other tool.
+     *
+     * @returns Why the call is refused and what is not, or null when it may run
      */
-    private checkForStuckBehavior(): boolean {
-        const now = Date.now();
-        
-        // Check if current tool is exempt (game tools, etc.)
-        const isExemptTool = this.lastToolName && this.circuitBreakerExemptTools.includes(this.lastToolName);
-        
-        // Check #1a: Consecutive same tool calls with SAME parameters (true stuck loop)
-        // For exempt tools, use a much higher threshold (10 instead of 3)
-        const sameParamsThreshold = isExemptTool ? 10 : this.MAX_CONSECUTIVE_SAME_TOOL;
-        if (this.consecutiveSameParamsCount >= sameParamsThreshold) {
-            this.stuckLoopDetections++;
-            this.modelLogger.warn(
-                `CIRCUIT BREAKER: Agent stuck calling ${this.lastToolName} with SAME parameters ${this.consecutiveSameParamsCount} consecutive times (detection #${this.stuckLoopDetections})`
-            );
-            return true;
-        }
-        
-        // Check #1b: Consecutive same tool calls with DIFFERENT parameters (might be legitimate, higher threshold)
-
-        if (!isExemptTool && this.consecutiveSameToolCount >= this.MAX_CONSECUTIVE_SAME_TOOL_WITH_DIFFERENT_PARAMS) {
-            this.stuckLoopDetections++;
-            this.modelLogger.warn(
-                `CIRCUIT BREAKER: Agent calling ${this.lastToolName} too many times (${this.consecutiveSameToolCount} consecutive calls, even with different params) (detection #${this.stuckLoopDetections})`
-            );
-            return true;
+    private findStuckLoop(
+        toolName: string,
+        paramsHash: string,
+        messageDriven: boolean
+    ): { reason: string; remedy: string } | null {
+        if (toolName === 'task_complete' && !messageDriven) {
+            return null;
         }
 
-        // For exempt tools, only block if it's REALLY excessive (e.g., 50+ calls)
-        if (isExemptTool && this.consecutiveSameToolCount >= 50) {
-            this.stuckLoopDetections++;
-            this.modelLogger.warn(
-                `CIRCUIT BREAKER: Even exempt tool ${this.lastToolName} called excessively (${this.consecutiveSameToolCount} times) (detection #${this.stuckLoopDetections})`
-            );
-            return true;
+        const isExemptTool = this.circuitBreakerExemptTools.includes(toolName);
+        const sameTool = this.lastToolName === toolName;
+        // The streaks this call would extend if it ran
+        const consecutiveCalls = sameTool ? this.consecutiveSameToolCount + 1 : 1;
+        const consecutiveSameParams = sameTool && this.lastToolParamsHash === paramsHash
+            ? this.consecutiveSameParamsCount + 1
+            : 1;
+        const sameParamsRemedy = `Calling ${toolName} with different arguments, or calling another tool, is not blocked.`;
+        const sameToolRemedy = `Calling another tool is not blocked; ${toolName} can run again after another tool has run.`;
+
+        // Check #1b: the same tool many times in a row, even with different
+        // arguments (exempt tools only when it is excessive: 50). Checked first:
+        // when it applies, different arguments are refused too, and the remedy
+        // has to say so.
+        const sameToolLimit = isExemptTool ? 50 : this.MAX_CONSECUTIVE_SAME_TOOL_WITH_DIFFERENT_PARAMS;
+        if (consecutiveCalls >= sameToolLimit) {
+            return { reason: `it already ran ${consecutiveCalls - 1} times in a row`, remedy: sameToolRemedy };
         }
-        
-        // Check #2: Same tool called too frequently within time window with same params
-        // Skip exempt tools (game tools, etc.) which legitimately need repeated calls
-        const recentCalls = this.recentToolCalls.filter(
-            call => now - call.timestamp <= this.CIRCUIT_BREAKER_WINDOW_MS
-        );
-        
-        // Count occurrences of each tool + params combination (excluding exempt tools)
-        const toolParamsCounts = recentCalls.reduce((acc, call) => {
-            // Skip exempt tools - they can be called frequently during valid gameplay
-            if (this.circuitBreakerExemptTools.includes(call.toolName)) {
-                return acc;
-            }
-            const key = `${call.toolName}:${call.paramsHash}`;
-            acc[key] = (acc[key] || 0) + 1;
-            return acc;
-        }, {} as Record<string, number>);
-        
-        // Check if any non-exempt tool+params combination is called too frequently
-        for (const [key, count] of Object.entries(toolParamsCounts)) {
-            if (count >= this.MAX_SAME_TOOL_CALLS) {
-                const [toolName] = key.split(':');
-                this.stuckLoopDetections++;
-                this.modelLogger.warn(
-                    `CIRCUIT BREAKER: Agent stuck calling ${toolName} with same params ${count} times in ${this.CIRCUIT_BREAKER_WINDOW_MS/1000}s window (detection #${this.stuckLoopDetections})`
-                );
-                return true;
+
+        // Check #1a: the same call over and over (exempt tools: 10 instead of 3)
+        const sameParamsLimit = isExemptTool ? 10 : this.MAX_CONSECUTIVE_SAME_TOOL;
+        if (consecutiveSameParams >= sameParamsLimit) {
+            return {
+                reason: `it already ran ${consecutiveSameParams - 1} times in a row with these arguments`,
+                remedy: sameParamsRemedy
+            };
+        }
+
+        // Check #2: the same call too often within the window, with other calls
+        // in between. Exempt tools legitimately repeat and are skipped.
+        if (!isExemptTool) {
+            const now = Date.now();
+            const ranInWindow = this.recentToolCalls.filter(call =>
+                call.toolName === toolName &&
+                call.paramsHash === paramsHash &&
+                now - call.timestamp <= this.CIRCUIT_BREAKER_WINDOW_MS
+            ).length;
+            if (ranInWindow + 1 >= this.MAX_SAME_TOOL_CALLS) {
+                return {
+                    reason: `it already ran ${ranInWindow} times with these arguments in the last ${this.CIRCUIT_BREAKER_WINDOW_MS / 1000} s`,
+                    remedy: sameParamsRemedy
+                };
             }
         }
-        
-        return false;
+
+        return null;
     }
 
     /**

@@ -554,7 +554,31 @@ export const validateToolInput = (schema: Record<string, any>, input: any): Vali
 };
 
 /**
- * Format validation errors for user-friendly display
+ * Name the first few validation errors on one line, for log lines and the
+ * first line of a rejection: "/edges/0 must be object; /edges/1 must be object (+4 more)".
+ * @param result - Validation result
+ * @param limit - How many errors to name before counting the rest
+ * @returns One-line summary of the errors
+ */
+export const summarizeValidationErrors = (result: ValidationResult, limit: number = 3): string => {
+    if (!Number.isInteger(limit) || limit < 1) {
+        throw new Error(`summarizeValidationErrors limit must be a positive integer, got ${limit}`);
+    }
+    const errors = result.errors ?? [];
+    if (errors.length === 0) {
+        return 'input did not match the tool schema';
+    }
+    const named = errors.slice(0, limit).join('; ');
+    return errors.length > limit ? `${named} (+${errors.length - limit} more)` : named;
+};
+
+/**
+ * Format validation errors for user-friendly display.
+ *
+ * This is the text the model gets back for a rejected call. The first line
+ * names the tool and summarizes the errors; the rest lists every error, then
+ * the tool's schema and the input as received, which the model needs to fix
+ * the call.
  * @param result - Validation result
  * @param toolName - Name of the tool
  * @param schema - Tool schema
@@ -570,9 +594,9 @@ export const formatValidationError = (
     if (result.valid) {
         return '';
     }
-    
+
     const lines: string[] = [
-        `❌ Invalid input for tool "${toolName}":`,
+        `❌ Invalid input for tool "${toolName}": ${summarizeValidationErrors(result)}`,
         ''
     ];
     
@@ -603,9 +627,36 @@ export const formatValidationError = (
     lines.push('');
     lines.push('Received input:');
     lines.push(JSON.stringify(input, null, 2));
-    
+
     return lines.join('\n');
 };
+
+/**
+ * A tool call whose input failed schema validation.
+ *
+ * `message` is formatValidationError's full text, which is what the model
+ * gets back. `summary` names the first few errors on one line, for logs: the
+ * full text runs to hundreds of lines for a large schema, and the server used
+ * to write it to the error log on every path a rejection took (Sentinel,
+ * 2026-09-23: one rejection went past Railway's 500 lines/s limit and
+ * ordinary run output was dropped).
+ */
+export class ToolInputValidationError extends Error {
+    /** Tool whose input was rejected */
+    public readonly toolName: string;
+    /** The first few validation errors on one line (see summarizeValidationErrors) */
+    public readonly summary: string;
+
+    public constructor(result: ValidationResult, toolName: string, schema: Record<string, unknown>, input: unknown) {
+        super(formatValidationError(result, toolName, schema, input));
+        if (result.valid) {
+            throw new Error(`ToolInputValidationError for "${toolName}" needs a failed validation result`);
+        }
+        this.name = 'ToolInputValidationError';
+        this.toolName = toolName;
+        this.summary = summarizeValidationErrors(result);
+    }
+}
 
 /**
  * Generate tool usage documentation with examples

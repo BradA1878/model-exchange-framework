@@ -25,9 +25,11 @@ Server controls add per-agent filesystem roots, private DM reads, and switches
 for correction, MXP, and intelligent assignment. Existing server history needs
 the explicit channel-history migration before writers resume. See the
 [5.0 upgrade guide](https://mxf.dev/#sdk/upgrade-5.md) and
-[server controls](https://mxf.dev/#server-agent-controls.md). Use SDK 5.0.2 or
+[server controls](https://mxf.dev/#server-agent-controls.md). Use SDK 5.0.4 or
 later: earlier 5.0.x SDKs sent the model the word `Success` instead of an
-external server's payload in the default prompt mode.
+external server's payload in the default prompt mode (before 5.0.2), and their
+circuit breaker could block `task_complete` and every other tool after one
+repeated call (before 5.0.4).
 
 ### Upgrading to 4.0
 

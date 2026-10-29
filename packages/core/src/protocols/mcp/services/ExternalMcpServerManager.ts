@@ -2161,8 +2161,14 @@ export class ExternalMcpServerManager extends EventEmitter {
         while (currentAttempt < maxAttempts) {
             try {
                 const result = await this.executeToolOnServerInternal(serverId, toolName, input);
+                // A call that succeeded, corrected or not, ends this agent's run of
+                // failed calls to the tool for the correction retry limit. A result
+                // with isError is the tool reporting a failure, not a success.
+                if (result?.isError !== true) {
+                    this.autoCorrectionService.recordSuccessfulCall(agentId as AgentId, channelId as ChannelId, toolName);
+                }
                 return result;
-                
+
             } catch (error) {
                 lastError = error instanceof Error ? error : new Error(String(error));
                 logger.error(`❌ External MCP tool ${toolName} failed on attempt ${currentAttempt + 1}: ${lastError.message}`);

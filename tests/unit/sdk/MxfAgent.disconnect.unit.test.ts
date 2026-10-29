@@ -279,7 +279,40 @@ describe('MxfAgent message turns and bare tool feedback', () => {
         await queue.waitForIdle();
         expect(execute).toHaveBeenCalledTimes(2);
         expect(history.filter(value => value.role === 'user')).toHaveLength(1);
-        expect(history.at(-1)?.content).toContain('blocked by circuit breaker');
+        // Bare mode adds no framework guidance: the result says only what happened.
+        expect(history.at(-1)?.content).toBe(
+            'Tool call blocked by circuit breaker: fetch_feed was not run because it already ran 2 times in a row with these arguments.'
+        );
+    });
+
+    it('starts each message activation with a fresh circuit breaker', async () => {
+        // Only a new task reset the breaker, so a call an agent makes once per
+        // activation was refused from the third activation on, however far apart.
+        const { agent, queue } = makeAgent();
+        const execute = jest.spyOn(agent, 'executeTool').mockResolvedValue({ result: 'data' });
+        const fetchLatest = {
+            model: 'test-model', content: [{ type: 'tool_use', id: 'tool-call', name: 'fetch_feed', input: { query: 'latest' } }]
+        };
+        mockSendWithContextStreaming
+            .mockResolvedValueOnce(fetchLatest).mockResolvedValueOnce(textResponse)
+            .mockResolvedValueOnce(fetchLatest).mockResolvedValueOnce(textResponse)
+            .mockResolvedValueOnce(fetchLatest).mockResolvedValueOnce(textResponse);
+        for (const id of ['first', 'second', 'third']) {
+            await receive(queue, id);
+            await queue.waitForIdle();
+        }
+        expect(execute).toHaveBeenCalledTimes(3);
+    });
+
+    it('checks task_complete like any other call in message mode, where it ends nothing', async () => {
+        const { agent, queue } = makeAgent();
+        const execute = jest.spyOn(agent, 'executeTool').mockResolvedValue({ result: 'noted' });
+        mockSendWithContextStreaming.mockResolvedValue({
+            model: 'test-model', content: [{ type: 'tool_use', id: 'tool-call', name: 'task_complete', input: { summary: 'same' } }]
+        });
+        await receive(queue);
+        await queue.waitForIdle();
+        expect(execute).toHaveBeenCalledTimes(2);
     });
 
     it('stores the original failed-tool error without a corrective user turn', async () => {

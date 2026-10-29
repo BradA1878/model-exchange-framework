@@ -430,6 +430,7 @@ export type EventType =
     | 'task:assigned'
     | 'task:completed'
     | 'task:failed'
+    | 'task:cancelled'
     | 'tool:executed'
     | 'mxp:message:converted'
     | 'mxp:message:encrypted'

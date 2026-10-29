@@ -16,6 +16,35 @@ failures propagate instead of claiming an unaudited success. Cancellation record
 its terminal outcome but cannot undo an already-issued external side effect.
 See [server controls](../server-agent-controls.md) for deployment settings.
 
+## Retry limit and logging
+
+Correction is attempted at most `maxRetryAttempts` times (default 3) for one
+agent's calls to one tool in one channel before one of those calls succeeds. A
+call that succeeds (the tool ran and reported no failure), as sent or after a
+correction, starts the count again; so does a correction reported as successful
+through `reportCorrectionResult`. Valid input alone does not: an external server
+can still reject the call. A run of failed calls past the limit gets no
+correction and the warning `Max retry attempts (3) exceeded for <tool> by agent
+<id>`. Before 5.0.4 the limit counted every attempt for the server's lifetime.
+
+A strategy counts only when its correction changes what validation checks. A
+suggestion equal to the input, or one that only repeats a conversion validation
+makes anyway (parsing a JSON string, turning `"10"` into `10`), is not applied
+and is not reported as a correction.
+
+A rejected input is one error line in the server log:
+
+```
+Tool input rejected: <tool> (agent <id>, channel <id>): /edges/0 must be object; /edges/1 must be object (+4 more)
+```
+
+The model gets the full text: every error, the tool's schema, and the input as
+received. The server writes that text to its log only at `LOG_LEVEL=debug`. A
+correction that fixes the input is one info line naming the strategy; a
+correction that leaves the input invalid is one debug line, and the call is
+rejected with what the model sent. Over HTTP, a rejected input is a 400 whose
+`error` field carries the full text.
+
 ## Overview
 
 The Auto-Correction System is designed to:

@@ -32,7 +32,7 @@ Shared state and memory associated with a channel, accessible by all agents in t
 The server-side service managing channel creation, membership, and context.
 
 ### Circuit Breaker
-A pattern that prevents runaway tool execution loops. When an agent calls the same tool repeatedly, the circuit breaker triggers to prevent infinite loops.
+The SDK agent's guard against tool-call loops. It blocks a call before it runs when that call repeats itself (the same tool with the same arguments, or the same tool many times in a row) and tells the model what was blocked. Other calls still run, and in task mode `task_complete` is never blocked.
 
 ### Code Execution Sandbox
 A secure, isolated Docker-based environment for running agent-generated code. Supports Bun runtime with CPU, memory, and time limits. See [Code Execution](./mxf/code-execution.md).

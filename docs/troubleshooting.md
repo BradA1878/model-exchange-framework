@@ -228,9 +228,19 @@ bun run docker:logs mxf-server
 ### Circuit Breaker Triggered
 
 **Symptoms:**
-- "Circuit breaker open" errors
-- Agent stops executing tools
-- Repeated tool failures
+- A tool result reading `Tool call blocked by circuit breaker: <tool> was not run because ...`
+- A `CIRCUIT BREAKER ACTIVATED: blocked <tool> because ...` line in the client log
+- Repeated tool failures before it
+
+**What it blocks:** one call, before it runs, when that call repeats itself: the
+same tool with the same arguments a third time in a row or a third time within
+30 seconds, or the same tool a 15th time in a row with any arguments. For exempt
+tools it is a 10th identical call in a row, or a 50th call in a row, and the
+30-second check does not apply. Every other call still runs,
+including the same tool with different arguments. In task mode `task_complete`
+is never blocked. A blocked call is not counted as a call, and each task and
+each message activation starts with a fresh breaker. Before 5.0.4 one repeated
+call blocked every tool, `task_complete` included, for 30 seconds.
 
 **Solutions:**
 

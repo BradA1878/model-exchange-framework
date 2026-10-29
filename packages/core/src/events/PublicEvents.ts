@@ -64,11 +64,16 @@ export const PUBLIC_MESSAGE_EVENTS = [
 
 /**
  * Public Task Events - Task lifecycle
+ *
+ * CANCELLED crosses the server-to-agent socket like COMPLETED and FAILED when
+ * an agent cancels a task over its socket. It was missing here, so on() threw
+ * and a consumer could not tell that cancellation from a failure or a timeout.
  */
 export const PUBLIC_TASK_EVENTS = [
     Events.Task.ASSIGNED,
     Events.Task.COMPLETED,
     Events.Task.FAILED,
+    Events.Task.CANCELLED,
     Events.Task.PROGRESS_UPDATED,
     Events.Task.CREATED,
     Events.Task.REQUEST,

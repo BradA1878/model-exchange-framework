@@ -2,6 +2,7 @@ const mockHandlers = new Map<string, (payload: unknown) => Promise<void>>();
 const mockEmit = jest.fn();
 let mockCorrectionEnabled = true;
 const mockAttemptCorrection = jest.fn();
+const mockRecordSuccessfulCall = jest.fn();
 jest.mock('@mxf-dev/core/events/EventBus', () => ({
     EventBus: { server: {
         on: jest.fn((event: string, handler: (payload: unknown) => Promise<void>) => {
@@ -23,7 +24,8 @@ jest.mock('@mxf-dev/core/utils/Logger', () => ({
 jest.mock('@mxf-dev/core/services/AutoCorrectionService', () => ({
     AutoCorrectionService: { getInstance: (): object => ({
         getConfig: (): object => ({ enabled: mockCorrectionEnabled }),
-        attemptCorrection: mockAttemptCorrection
+        attemptCorrection: mockAttemptCorrection,
+        recordSuccessfulCall: mockRecordSuccessfulCall
     }) }
 }));
 
@@ -52,7 +54,9 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
             { name: 'read_file', description: 'read', inputSchema: { type: 'object' } }
         ] };
     } else if (message.method === 'tools/call') {
-        error = { code: -32602, message: 'invalid path' };
+        if (message.params.arguments.path === 'notes.txt') result = { content: [{ type: 'text', text: 'notes' }] };
+        else if (message.params.arguments.path === 'locked.txt') result = { content: [{ type: 'text', text: 'locked' }], isError: true };
+        else error = { code: -32602, message: 'invalid path' };
     } else if (message.method === 'ping') result = {};
     if (result || error) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result, error }) + '\\n');
 });
@@ -96,6 +100,7 @@ describe('operator agent filesystem registration and readiness', () => {
         mockHandlers.clear();
         mockCorrectionEnabled = true;
         mockAttemptCorrection.mockReset().mockResolvedValue({ corrected: false });
+        mockRecordSuccessfulCall.mockReset();
     });
     afterEach(async () => {
         await Promise.all(managers.splice(0).map(manager => manager.shutdown()));
@@ -318,5 +323,31 @@ describe('operator agent filesystem registration and readiness', () => {
         expect(mockAttemptCorrection).toHaveBeenCalledTimes(enabled ? 1 : 0);
         expect(calls[0][2]).toEqual({ name: 'read_file', arguments: { path: 'original' } });
         if (enabled) expect(calls[1][2]).toEqual({ name: 'read_file', arguments: { path: 'corrected' } });
+        expect(mockRecordSuccessfulCall).not.toHaveBeenCalled();
+    });
+
+    it('records each external call that succeeds, corrected or not, for the correction retry limit', async () => {
+        const manager = createManager();
+        await manager.registerAgentFilesystemServer(configuration(), 'agent-a');
+
+        await manager.executeToolOnServer('filesystem:agent-a', 'read_file', { path: 'notes.txt' }, 'agent-a', 'channel-a');
+        expect(mockRecordSuccessfulCall).toHaveBeenCalledWith('agent-a', 'channel-a', 'read_file');
+
+        mockRecordSuccessfulCall.mockClear();
+        mockAttemptCorrection.mockResolvedValue({ corrected: true, correctedParameters: { path: 'notes.txt' } });
+        await manager.executeToolOnServer('filesystem:agent-a', 'read_file', { path: 'original' }, 'agent-a', 'channel-a');
+        expect(mockAttemptCorrection).toHaveBeenCalledTimes(1);
+        expect(mockRecordSuccessfulCall).toHaveBeenCalledTimes(1);
+        expect(mockRecordSuccessfulCall).toHaveBeenCalledWith('agent-a', 'channel-a', 'read_file');
+    });
+
+    it('does not record a result the tool marked isError as a successful call', async () => {
+        const manager = createManager();
+        await manager.registerAgentFilesystemServer(configuration(), 'agent-a');
+
+        const result = await manager.executeToolOnServer('filesystem:agent-a', 'read_file', { path: 'locked.txt' }, 'agent-a', 'channel-a');
+
+        expect(result).toEqual({ content: [{ type: 'text', text: 'locked' }], isError: true });
+        expect(mockRecordSuccessfulCall).not.toHaveBeenCalled();
     });
 });

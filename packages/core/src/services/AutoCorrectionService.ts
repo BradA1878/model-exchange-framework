@@ -29,6 +29,7 @@
  * - Safety constraints to prevent infinite loops
  */
 
+import { isDeepStrictEqual } from 'util';
 import { v4 as uuidv4 } from 'uuid';
 import { Observable, Subject, Subscription } from 'rxjs';
 import { Logger } from '../utils/Logger.js';
@@ -36,6 +37,7 @@ import { EventBus } from '../events/EventBus.js';
 import { Events } from '../events/EventNames.js';
 import { ValidationPerformanceService } from './ValidationPerformanceService.js';
 import { PatternLearningService } from './PatternLearningService.js';
+import { validateToolInput } from '../protocols/mcp/McpToolSchema.js';
 import { AgentId } from '../types/Agent.js';
 import { ChannelId } from '../types/ChannelContext.js';
 
@@ -75,6 +77,12 @@ export interface CorrectionAttempt {
  */
 export interface AutoCorrectionConfig {
     enabled: boolean;
+    /**
+     * Correction attempts allowed for one agent's calls to one tool in one
+     * channel before one of those calls succeeds. A successful call
+     * (recordSuccessfulCall, or a correction reported as successful) starts
+     * the count again.
+     */
     maxRetryAttempts: number;
     confidenceThreshold: number;
     retryDelayBase: number; // milliseconds
@@ -116,8 +124,11 @@ export class AutoCorrectionService {
     }
     private readonly environmentEnabled: boolean;
     
-    // Correction tracking
+    // Correction tracking. correctionAttempts is history for statistics (last 10
+    // per key, successes included); attemptsSinceLastSuccess is what
+    // maxRetryAttempts limits, and a successful call clears it.
     private readonly correctionAttempts = new Map<string, CorrectionAttempt[]>();
+    private readonly attemptsSinceLastSuccess = new Map<string, number>();
     private readonly retryTimers = new Map<string, NodeJS.Timeout>();
     
     // Events
@@ -190,12 +201,18 @@ export class AutoCorrectionService {
             return { corrected: false, shouldRetry: false };
         }
 
-        const correctionKey = `${agentId}:${channelId}:${toolName}`;
-        const existingAttempts = this.correctionAttempts.get(correctionKey) || [];
-        
-        // Check if we've exceeded max retry attempts
-        if (existingAttempts.length >= this.config.maxRetryAttempts) {
-            this.logger.warn(`Max retry attempts (${this.config.maxRetryAttempts}) exceeded for ${toolName}`);
+        const correctionKey = this.getCorrectionKey(agentId, channelId, toolName);
+        const attemptsInRun = this.attemptsSinceLastSuccess.get(correctionKey) ?? 0;
+
+        // The limit covers one run of failed calls. It used to count every
+        // attempt the key had ever recorded, so after an agent's third correction
+        // attempt on a tool, its calls to that tool were never corrected again
+        // until the server restarted.
+        if (attemptsInRun >= this.config.maxRetryAttempts) {
+            this.logger.warn(
+                `Max retry attempts (${this.config.maxRetryAttempts}) exceeded for ${toolName} by agent ${agentId}: ` +
+                `no correction until a call to it succeeds`
+            );
             return { corrected: false, shouldRetry: false };
         }
 
@@ -236,19 +253,9 @@ export class AutoCorrectionService {
                 };
             }
 
-            // Apply the correction
-            const correctedParameters = await this.applyCorrectionStrategy(
-                bestStrategy.type,
-                toolName,
-                originalParameters,
-                errorMessage,
-                toolSchema
-            );
-
-            if (!correctedParameters) {
-                this.logger.warn(`Correction strategy ${bestStrategy.type} failed to generate parameters`);
-                return { corrected: false, shouldRetry: false, attemptId };
-            }
+            // The suggestion that was evaluated is the one applied. Re-running the
+            // strategy here could return something different from what was scored.
+            const correctedParameters = bestStrategy.suggestedCorrection;
 
             // Create correction attempt record
             const attempt: CorrectionAttempt = {
@@ -266,8 +273,8 @@ export class AutoCorrectionService {
 
             this.recordCorrectionAttempt(correctionKey, attempt);
 
-            // Calculate retry delay
-            const retryDelay = this.calculateRetryDelay(existingAttempts.length);
+            // Calculate retry delay: the backoff restarts with each run of failures
+            const retryDelay = this.calculateRetryDelay(attemptsInRun);
 
 
             return {
@@ -322,7 +329,9 @@ export class AutoCorrectionService {
         this.correctionEvents$.next(foundAttempt);
 
         if (successful) {
-            
+            // A corrected call that succeeded ends the run of failures.
+            this.attemptsSinceLastSuccess.delete(correctionKey);
+
             // Learn from successful correction if enabled
             if (this.config.learnFromSuccessfulCorrections) {
                 await this.learnFromSuccessfulCorrection(foundAttempt);
@@ -350,7 +359,19 @@ export class AutoCorrectionService {
     // =============================================================================
 
     /**
-     * Find the best correction strategy for a given error
+     * Find the best correction strategy for a given error.
+     *
+     * A strategy counts only when its suggestion changes what validation checks.
+     * A suggestion equal to the input corrects nothing: re-validating it fails
+     * the same way, and it used to be reported as a correction anyway — at
+     * confidence 0.9 for a malformed string sent for an array (Sentinel,
+     * 2026-10-28), or from a learned pattern that added no key the input lacked.
+     *
+     * With a schema the comparison is on the input as validateToolInput sees it.
+     * Validation parses JSON strings and converts numeric and boolean strings
+     * before it checks anything, so a suggestion that only repeats one of those
+     * conversions (json_string_conversion parsing an array string, type_mismatch
+     * turning "10" into 10) changes nothing it checks.
      */
     private async findBestCorrectionStrategy(
         toolName: string,
@@ -360,15 +381,18 @@ export class AutoCorrectionService {
     ): Promise<{
         type: CorrectionStrategyType;
         confidence: number;
-        suggestedCorrection?: Record<string, any>;
+        suggestedCorrection: Record<string, unknown>;
         reasoning?: string;
     } | null> {
         const strategies: Array<{
             type: CorrectionStrategyType;
             confidence: number;
-            suggestedCorrection?: Record<string, any>;
+            suggestedCorrection: Record<string, unknown>;
             reasoning?: string;
         }> = [];
+        const asValidated = (input: Record<string, unknown>): unknown =>
+            toolSchema ? validateToolInput(toolSchema, input).coercedInput ?? input : input;
+        const validatedInput = asValidated(parameters);
 
         // Evaluate each enabled strategy
         for (const strategyType of this.config.enabledStrategies) {
@@ -377,7 +401,9 @@ export class AutoCorrectionService {
 
             try {
                 const result = await strategy.analyze(toolName, parameters, errorMessage, toolSchema);
-                if (result.canCorrect) {
+                if (result.canCorrect &&
+                    result.suggestedCorrection !== undefined &&
+                    !isDeepStrictEqual(asValidated(result.suggestedCorrection), validatedInput)) {
                     strategies.push({
                         type: strategyType,
                         confidence: result.confidence,
@@ -391,34 +417,9 @@ export class AutoCorrectionService {
         }
 
         // Return the highest confidence strategy
-        return strategies.length > 0 
+        return strategies.length > 0
             ? strategies.sort((a, b) => b.confidence - a.confidence)[0]
             : null;
-    }
-
-    /**
-     * Apply a specific correction strategy
-     */
-    private async applyCorrectionStrategy(
-        strategyType: CorrectionStrategyType,
-        toolName: string,
-        originalParameters: Record<string, any>,
-        errorMessage: string,
-        toolSchema?: any
-    ): Promise<Record<string, any> | null> {
-        const strategy = this.strategies.get(strategyType);
-        if (!strategy) {
-            this.logger.error(`Strategy ${strategyType} not found`);
-            return null;
-        }
-
-        try {
-            const result = await strategy.analyze(toolName, originalParameters, errorMessage, toolSchema);
-            return result.suggestedCorrection || null;
-        } catch (error) {
-            this.logger.error(`Failed to apply strategy ${strategyType}:`, error);
-            return null;
-        }
     }
 
     // =============================================================================
@@ -656,19 +657,25 @@ export class AutoCorrectionService {
                         if (key in corrected && schema.type) {
                             const currentType = typeof corrected[key];
                             const expectedType = schema.type;
-                            
-                            // Check if type conversion is needed
+
+                            // Check if type conversion is needed. A string sent for an
+                            // array is not converted here: validateToolInput already
+                            // parses it (JSON, XML-style items, one item per line), so a
+                            // conversion here could only repeat that parse.
                             if ((expectedType === 'object' && currentType === 'string') ||
-                                (expectedType === 'array' && currentType === 'string') ||
                                 (expectedType === 'number' && currentType === 'string') ||
                                 (expectedType === 'boolean' && currentType === 'string') ||
                                 (expectedType === 'string' && currentType !== 'string')) {
-                                
+
                                 try {
-                                    corrected[key] = this.convertType(corrected[key], expectedType as any);
-                                    correctionCount++;
-                                    schemaBasedCorrections++;
+                                    const converted = this.convertType(corrected[key], expectedType);
+                                    if (!isDeepStrictEqual(converted, corrected[key])) {
+                                        corrected[key] = converted;
+                                        correctionCount++;
+                                        schemaBasedCorrections++;
+                                    }
                                 } catch (error) {
+                                    // No conversion to the expected type: leave the value.
                                 }
                             }
                         }
@@ -687,13 +694,21 @@ export class AutoCorrectionService {
                         if (patterns.successful.length > 0) {
                             const bestPattern = patterns.successful[0];
 
-                            // Try to match types from successful patterns
+                            // Try to match types from successful patterns. typeof calls
+                            // an array or null "object"; neither has a conversion, and
+                            // converting toward "object" wrapped a string sent for an
+                            // array as { value }.
                             for (const [key, value] of Object.entries(bestPattern.parameters)) {
                                 if (key in corrected && typeof corrected[key] !== typeof value) {
+                                    const targetType = Array.isArray(value) ? 'array' : value === null ? 'null' : typeof value;
                                     try {
-                                        corrected[key] = this.convertType(corrected[key], typeof value as any);
-                                        correctionCount++;
+                                        const converted = this.convertType(corrected[key], targetType);
+                                        if (!isDeepStrictEqual(converted, corrected[key])) {
+                                            corrected[key] = converted;
+                                            correctionCount++;
+                                        }
                                     } catch (error) {
+                                        // No conversion to the pattern's type: leave the value.
                                     }
                                 }
                             }
@@ -834,9 +849,13 @@ export class AutoCorrectionService {
     }
 
     /**
-     * Convert value to target type
+     * Convert value to target type.
+     *
+     * Only string, number, boolean, and object have conversions. Any other target
+     * throws, and the caller leaves the value alone: returning it unchanged used
+     * to let type_mismatch count an untouched value as a correction.
      */
-    private convertType(value: any, targetType: 'string' | 'number' | 'boolean' | 'object'): any {
+    private convertType(value: unknown, targetType: string): unknown {
         switch (targetType) {
             case 'string':
                 // Objects and arrays are stringified as JSON so the corrected
@@ -903,7 +922,7 @@ export class AutoCorrectionService {
                 // Last resort: wrap primitive in object
                 return { value };
             default:
-                return value;
+                throw new Error(`No conversion to ${targetType}`);
         }
     }
 
@@ -921,13 +940,19 @@ export class AutoCorrectionService {
         return Math.floor(delay + jitter);
     }
 
+    /** Key for one agent's calls to one tool in one channel. */
+    private getCorrectionKey(agentId: AgentId, channelId: ChannelId, toolName: string): string {
+        return `${agentId}:${channelId}:${toolName}`;
+    }
+
     /**
-     * Record a correction attempt
+     * Record a correction attempt in the history and in the key's current run
      */
     private recordCorrectionAttempt(correctionKey: string, attempt: CorrectionAttempt): void {
         const attempts = this.correctionAttempts.get(correctionKey) || [];
         attempts.push(attempt);
         this.correctionAttempts.set(correctionKey, attempts);
+        this.attemptsSinceLastSuccess.set(correctionKey, (this.attemptsSinceLastSuccess.get(correctionKey) ?? 0) + 1);
 
         // Clean up old attempts (keep last 10)
         if (attempts.length > 10) {
@@ -956,22 +981,15 @@ export class AutoCorrectionService {
 
     /**
      * Audit correction attempt
-     * Logs correction attempts for analytics and debugging
+     * Logs correction attempts for analytics and debugging. Listeners get each
+     * attempt from correctionEvents. This used to emit 'correction:attempt' on
+     * EventBus.server as well — an event no definition declares, with a payload
+     * the bus rejects — so every reportCorrectionResult call threw.
      */
     private async auditCorrectionAttempt(attempt: CorrectionAttempt): Promise<void> {
-        // Log correction attempt for analytics
         this.logger.info(`Correction attempt: tool=${attempt.toolName}, ` +
             `strategy=${attempt.strategy}, success=${attempt.successful}, ` +
             `confidence=${attempt.confidence.toFixed(2)}`);
-
-        // Emit event for external systems to capture (can be persisted by listeners)
-        EventBus.server.emit('correction:attempt', {
-            toolName: attempt.toolName,
-            strategy: attempt.strategy,
-            successful: attempt.successful,
-            confidence: attempt.confidence,
-            timestamp: Date.now()
-        });
     }
 
     /**
@@ -1023,6 +1041,19 @@ export class AutoCorrectionService {
     // =============================================================================
     // PUBLIC API
     // =============================================================================
+
+    /**
+     * Record that an agent's call to a tool succeeded: the tool ran, with the
+     * input as sent or as corrected, and reported no failure.
+     *
+     * That ends the run of failed calls that maxRetryAttempts limits, so the
+     * agent's next failed call to the tool can be corrected again. Callers that
+     * execute tools (the socket executor, the external MCP server manager) call
+     * this for every call that succeeds; valid input alone is not a success.
+     */
+    public recordSuccessfulCall(agentId: AgentId, channelId: ChannelId, toolName: string): void {
+        this.attemptsSinceLastSuccess.delete(this.getCorrectionKey(agentId, channelId, toolName));
+    }
 
     /**
      * Get correction events observable
@@ -1097,6 +1128,7 @@ export class AutoCorrectionService {
      */
     public clearCorrectionHistory(): void {
         this.correctionAttempts.clear();
+        this.attemptsSinceLastSuccess.clear();
         this.retryTimers.forEach(timer => clearTimeout(timer));
         this.retryTimers.clear();
     }

@@ -37,6 +37,7 @@ import {
     ToolAuthorizationError
 } from '../../socket/services/ToolAuthorizationPolicy';
 import { McpToolDefinition, McpToolHandlerContext, McpToolHandlerResult, getMcpToolResultData } from '@mxf-dev/core/protocols/mcp/McpServerTypes';
+import { ToolInputValidationError } from '@mxf-dev/core/protocols/mcp/McpToolSchema';
 import { UserRole } from '@mxf-dev/core/models/user';
 import { v4 as uuidv4 } from 'uuid';
 import { loadActiveChannelRuntimePolicy } from '../security/ChannelRuntimePolicy';
@@ -337,13 +338,30 @@ export const executeTool = async (req: Request, res: Response): Promise<void> =>
                 });
             },
             error: (error: Error) => {
-                logger.error(`Error executing tool ${name}: ${error}`);
-                
+                // A rejected input is one line: its full text (the tool's schema and
+                // the input as received) goes back in the response.
+                if (error instanceof ToolInputValidationError) {
+                    logger.error(
+                        `Tool input rejected: ${name} ` +
+                        `(agent ${authenticatedAgent.agentId}, channel ${authenticatedAgent.channelId}): ${error.summary}`
+                    );
+                } else {
+                    logger.error(`Error executing tool ${name}: ${error}`);
+                }
+
                 // Return appropriate status based on error
                 if (error instanceof ToolAuthorizationError) {
                     res.status(403).json({
                         success: false,
                         message: 'MCP tool execution is not authorized',
+                        error: error.message
+                    });
+                } else if (error instanceof ToolInputValidationError) {
+                    // Checked before the text matches below: the message carries the
+                    // tool's schema and the input, which can contain "not found".
+                    res.status(400).json({
+                        success: false,
+                        message: 'Invalid tool input',
                         error: error.message
                     });
                 } else if (error.message?.includes('not found') || error.message?.includes('does not exist')) {

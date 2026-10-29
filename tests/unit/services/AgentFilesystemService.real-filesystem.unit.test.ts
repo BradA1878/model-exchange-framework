@@ -16,7 +16,8 @@ jest.mock('@mxf-dev/core/events/EventBus', () => ({
 jest.mock('@mxf-dev/core/services/AutoCorrectionService', () => ({
     AutoCorrectionService: { getInstance: (): object => ({
         getConfig: (): object => ({ enabled: false }),
-        attemptCorrection: jest.fn(() => { throw new Error('Correction must remain disabled'); })
+        attemptCorrection: jest.fn(() => { throw new Error('Correction must remain disabled'); }),
+        recordSuccessfulCall: jest.fn()
     }) }
 }));
 

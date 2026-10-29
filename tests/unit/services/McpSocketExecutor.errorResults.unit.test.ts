@@ -78,14 +78,16 @@ jest.mock('@mxf-dev/core/schemas/EventPayloadSchema', () => ({
     validateMcpEventPayload: jest.fn()
 }));
 jest.mock('@mxf-dev/core/protocols/mcp/McpToolSchema', (): object => ({
+    // Keep the real exports (ToolInputValidationError and friends); only
+    // validation is stubbed to accept every input.
+    ...(jest.requireActual('@mxf-dev/core/protocols/mcp/McpToolSchema') as object),
     validateToolInput: (_schema: unknown, input: unknown): {
         valid: boolean;
         coercedInput: unknown;
     } => ({
         valid: true,
         coercedInput: input
-    }),
-    formatValidationError: jest.fn()
+    })
 }));
 jest.mock('@mxf-dev/core/utils/ToolPaginationUtils', (): object => ({
     checkResultSize: (content: unknown): unknown => content
@@ -95,8 +97,9 @@ jest.mock('@mxf-dev/core/utils/ParameterNormalizer', (): object => ({
 }));
 jest.mock('@mxf-dev/core/services/AutoCorrectionService', (): object => ({
     AutoCorrectionService: {
-        getInstance: (): { attemptCorrection: jest.Mock } => ({
-            attemptCorrection: jest.fn()
+        getInstance: (): { attemptCorrection: jest.Mock; recordSuccessfulCall: jest.Mock } => ({
+            attemptCorrection: jest.fn(),
+            recordSuccessfulCall: jest.fn()
         })
     }
 }));

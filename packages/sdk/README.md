@@ -53,13 +53,18 @@ results now retain their full content arrays and result envelopes. Consumers of
 `McpToolHandlerResult` must narrow `content` with `Array.isArray()` before reading
 internal `.data` fields.
 
-Use 5.0.3 or later. In 5.0.0 and 5.0.1 the framework prompt mode (every mode
+Use 5.0.4 or later. In 5.0.0 and 5.0.1 the framework prompt mode (every mode
 except bare) sent the model the word `Success` in place of an external server's
 payload. 5.0.2 sends the content blocks' text, sends falsy and unrecognized
 payloads as they are instead of `Success`, and lets `task_complete` accept a call
 that carries only `details`. 5.0.3 tells the model when a turn had no text and no
 tool call, and the matching server reports an unregistered tool name as unknown,
-with the closest callable tools, instead of "not authorized".
+with the closest callable tools, instead of "not authorized". In 5.0.4 the
+circuit breaker blocks only the call that repeats itself, never `task_complete` in
+task mode, and starts fresh with each message activation; a failed tool call is
+logged once, as one line; and `task:cancelled` is a public event. The matching
+server logs a rejected tool input as one line and limits auto-correction retries
+per run of failed calls instead of for its lifetime.
 
 This release adds bare operator prompts, message-triggered activations, request
 capture, history-trim events, and explicit circuit control. Defaults retain the

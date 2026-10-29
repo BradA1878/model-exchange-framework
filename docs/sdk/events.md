@@ -230,6 +230,11 @@ agent.on(Events.Task.FAILED, (payload) => {
     console.error('Task failed:', payload.data.taskId);
     console.error('Error:', payload.data.error);
 });
+
+// Task cancellation (the task is at payload.data.task, with its new status)
+agent.on(Events.Task.CANCELLED, (payload) => {
+    console.log('Task cancelled:', payload.data.taskId);
+});
 ```
 
 ### Memory Events
@@ -368,6 +373,7 @@ All available events organized by category:
 - `Events.Task.ASSIGNED`
 - `Events.Task.COMPLETED`
 - `Events.Task.FAILED`
+- `Events.Task.CANCELLED`
 - `Events.Task.PROGRESS_UPDATED`
 
 ### Memory Events

@@ -2237,15 +2237,10 @@ export const auto_correction_test = {
                     processingTime: Date.now() - startTime
                 };
                 
-                // Report the REAL outcome of the correction attempt — random
-                // "success" polluted the auto-correction learning store.
-                if (correctionResult.attemptId) {
-                    await correctionService.reportCorrectionResult(
-                        correctionResult.attemptId,
-                        correctionResult.corrected,
-                        correctionResult.corrected ? undefined : 'Correction attempt did not produce corrected parameters'
-                    );
-                }
+                // No outcome is reported: this test never runs the corrected call, so
+                // whether the correction works is unknown. Reporting `corrected` as a
+                // success stored the untried suggestion as a learned pattern and ended
+                // the agent's run of failed calls to the tool for the retry limit.
             }
             
             result.totalProcessingTime = Date.now() - startTime;

@@ -26,7 +26,7 @@
  */
 
 import { Observable, from, of, throwError, firstValueFrom } from 'rxjs';
-import { map, mergeMap, catchError } from 'rxjs/operators';
+import { map, mergeMap, tap } from 'rxjs/operators';
 import { createStrictValidator } from '@mxf-dev/core/utils/validation';
 import { Logger } from '@mxf-dev/core/utils/Logger';
 import { checkResultSize } from '@mxf-dev/core/utils/ToolPaginationUtils';
@@ -34,7 +34,11 @@ import { McpToolHandlerContext, McpToolHandlerResult, getMcpToolResultData } fro
 import { McpToolInput } from '@mxf-dev/core/protocols/mcp/IMcpClient';
 import { Events } from '@mxf-dev/core/events/EventNames';
 import { EventBus } from '@mxf-dev/core/events/EventBus';
-import { validateToolInput, formatValidationError } from '@mxf-dev/core/protocols/mcp/McpToolSchema';
+import {
+    validateToolInput,
+    summarizeValidationErrors,
+    ToolInputValidationError
+} from '@mxf-dev/core/protocols/mcp/McpToolSchema';
 import { createMcpToolErrorPayload, createMcpToolResultPayload } from '@mxf-dev/core/schemas/EventPayloadSchema';
 import { McpToolRegistry } from '../../api/services/McpToolRegistry';
 import { getHybridMcpToolRegistry } from '../../mcp/services/HybridMcpRegistryAccess';
@@ -157,7 +161,9 @@ export class McpSocketExecutor {
      * Create a new MCP Socket Executor (private constructor for singleton)
      */
     private constructor() {
-        this.logger = new Logger('info', 'McpSocketExecutor', 'server');
+        // 'debug' so LOG_LEVEL=debug shows the full text of a rejected input;
+        // at the default LOG_LEVEL (info) the server level still caps it.
+        this.logger = new Logger('debug', 'McpSocketExecutor', 'server');
         this.autoCorrectionService = AutoCorrectionService.getInstance();
         this.setupEventHandlers();
     }
@@ -266,7 +272,17 @@ export class McpSocketExecutor {
                     // write and the original request share the same outcome.
                     if (error instanceof ToolExecutionCancelledError) return;
                     const errorMessage = error instanceof Error ? error.message : String(error);
-                    this.logger.error(`Tool execution error for ${payload.data.toolName}: ${errorMessage}`);
+                    if (error instanceof ToolInputValidationError) {
+                        // One line per rejected call. The full text goes to the model in
+                        // TOOL_ERROR below; it carries the tool's schema and the input,
+                        // hundreds of lines for a large schema.
+                        this.logger.error(
+                            `Tool input rejected: ${payload.data.toolName} ` +
+                            `(agent ${payload.agentId}, channel ${payload.channelId}): ${error.summary}`
+                        );
+                    } else {
+                        this.logger.error(`Tool execution error for ${payload.data.toolName}: ${errorMessage}`);
+                    }
 
                     EventBus.server.emit(Events.Mcp.TOOL_ERROR, createMcpToolErrorPayload(
                         Events.Mcp.TOOL_ERROR,
@@ -498,13 +514,18 @@ export class McpSocketExecutor {
                     // Validate input against schema with detailed error reporting
                     const validationResult = validateToolInput(tool.inputSchema, normalizedInput);
                     if (!validationResult.valid) {
-                        const errorMessage = formatValidationError(validationResult, toolName, tool.inputSchema, normalizedInput);
-                        this.logger.error(`Tool validation failed:\n${errorMessage}`);
+                        // The model gets the full text: every error, the tool's schema, and
+                        // the input as received. The log gets it once, at debug; the
+                        // TOOL_CALL handler writes the one error line for the rejection.
+                        const rejection = new ToolInputValidationError(
+                            validationResult, toolName, tool.inputSchema, normalizedInput
+                        );
+                        this.logger.debug(`Rejected input for ${toolName} (agent ${context.agentId}):\n${rejection.message}`);
 
                         // Operator-disabled correction returns the original schema
                         // error without invoking correction or pattern learning.
                         if (!this.autoCorrectionService.getConfig().enabled) {
-                            return throwError(() => new Error(errorMessage));
+                            return throwError(() => rejection);
                         }
 
                         // Attempt auto-correction before failing
@@ -513,34 +534,38 @@ export class McpSocketExecutor {
                             context.channelId as string,  // Already validated above
                             toolName,
                             normalizedInput,
-                            errorMessage,
+                            rejection.message,
                             tool.inputSchema
                         )).pipe(
+                            // attemptCorrection reports its own failures as "not corrected",
+                            // so nothing here catches errors. A catchError used to follow
+                            // this mergeMap; it caught the deliberate rejections below and
+                            // logged each one again.
                             mergeMap(correctionResult => {
-                                if (correctionResult.corrected && correctionResult.correctedParameters) {
-                                    
-                                    // Re-validate the corrected parameters
-                                    const correctedValidationResult = validateToolInput(tool.inputSchema, correctionResult.correctedParameters);
-                                    if (correctedValidationResult.valid) {
-                                        // Use the corrected parameters
-                                        return of({
-                                            tool,
-                                            correctedInput: correctedValidationResult.coercedInput ?? correctionResult.correctedParameters
-                                        });
-                                    } else {
-                                        // Corrected parameters still invalid
-                                        const correctedErrorMessage = formatValidationError(correctedValidationResult, toolName, tool.inputSchema, correctionResult.correctedParameters);
-                                        this.logger.error(`Auto-corrected parameters still invalid:\n${correctedErrorMessage}`);
-                                        return throwError(() => new Error(errorMessage));
-                                    }
-                                } else {
-                                    // Auto-correction failed
-                                    return throwError(() => new Error(errorMessage));
+                                if (!correctionResult.corrected || !correctionResult.correctedParameters) {
+                                    return throwError(() => rejection);
                                 }
-                            }),
-                            catchError(correctionError => {
-                                this.logger.error(`Auto-correction error: ${correctionError}`);
-                                return throwError(() => new Error(errorMessage));
+
+                                // Re-validate the corrected parameters
+                                const correctedValidationResult = validateToolInput(tool.inputSchema, correctionResult.correctedParameters);
+                                if (!correctedValidationResult.valid) {
+                                    // The call is rejected with what the model sent, not with
+                                    // what the correction made of it.
+                                    this.logger.debug(
+                                        `Auto-correction for ${toolName} (strategy ${correctionResult.strategy}) left the input invalid: ` +
+                                        summarizeValidationErrors(correctedValidationResult)
+                                    );
+                                    return throwError(() => rejection);
+                                }
+
+                                this.logger.info(
+                                    `Auto-corrected input for ${toolName} (agent ${context.agentId}, strategy ${correctionResult.strategy}): ` +
+                                    rejection.summary
+                                );
+                                return of({
+                                    tool,
+                                    correctedInput: correctedValidationResult.coercedInput ?? correctionResult.correctedParameters
+                                });
                             })
                         );
                     }
@@ -555,7 +580,21 @@ export class McpSocketExecutor {
                     context,
                     tool.handler,
                     resolvedExternal?.isExternal ? resolvedExternal.source : undefined
-                )))
+                )).pipe(
+                    // A call that succeeded ends this agent's run of failed calls to the
+                    // tool, which is what the correction retry limit counts. Valid input
+                    // alone is not enough: an external server can still reject the call,
+                    // and its own correction attempt belongs to the same run.
+                    tap(result => {
+                        if (describeToolResultFailure(result) === null) {
+                            this.autoCorrectionService.recordSuccessfulCall(
+                                context.agentId as string,
+                                context.channelId as string,
+                                toolName
+                            );
+                        }
+                    })
+                ))
             );
         } catch (error) {
             // A rejected call never owns another execution's tracking entry.

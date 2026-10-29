@@ -547,6 +547,7 @@ agent.mxfService.off(Events.Message.AGENT_MESSAGE);
 - `Events.Task.ASSIGNED`
 - `Events.Task.COMPLETED`
 - `Events.Task.FAILED`
+- `Events.Task.CANCELLED`
 - `Events.Task.PROGRESS_UPDATED`
 - `Events.Task.CREATED`
 

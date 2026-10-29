@@ -26,7 +26,7 @@ jest.mock('@mxf-dev/core/utils/Logger', () => ({
 }));
 jest.mock('@mxf-dev/core/services/AutoCorrectionService', () => ({
     AutoCorrectionService: { getInstance: (): object => ({
-        getConfig: (): object => ({ enabled: false }), attemptCorrection: jest.fn()
+        getConfig: (): object => ({ enabled: false }), attemptCorrection: jest.fn(), recordSuccessfulCall: jest.fn()
     }) }
 }));
 jest.mock('../../../src/server/socket/services/McpService', () => ({

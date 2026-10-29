@@ -3,10 +3,11 @@ import { of, throwError } from 'rxjs';
 
 const mockExecuteTool = jest.fn();
 const mockLoadActiveChannelRuntimePolicy = jest.fn();
+const mockLoggerError = jest.fn();
 
 jest.mock('@mxf-dev/core/utils/Logger', () => ({
     Logger: class MockLogger {
-        error = jest.fn();
+        error = mockLoggerError;
         warn = jest.fn();
         info = jest.fn();
         debug = jest.fn();
@@ -41,6 +42,7 @@ jest.mock('../../../src/server/api/security/ChannelRuntimePolicy', () => ({
 
 import { executeTool, registerTool } from '../../../src/server/api/controllers/mcpController';
 import { McpToolRegistry } from '../../../src/server/api/services/McpToolRegistry';
+import { ToolInputValidationError, validateToolInput } from '@mxf-dev/core/protocols/mcp/McpToolSchema';
 import { ToolAuthorizationError } from '../../../src/server/socket/services/ToolAuthorizationPolicy';
 
 type AuthenticatedRequest = Request & {
@@ -202,6 +204,27 @@ describe('mcpController.executeTool authenticated execution context', () => {
             success: false,
             error: expect.stringContaining('not registered')
         }));
+    });
+
+    it.each([
+        ['a rejected input', 'Path of the note'],
+        // The full text carries the schema. Matched as text, a description saying
+        // "does not exist" turned the rejection into a 404.
+        ['a rejected input whose schema says "does not exist"', 'Returns null when the note does not exist']
+    ])('answers %s with 400 and the full text, and logs one line', async (_label, description) => {
+        const schema = { type: 'object', properties: { path: { type: 'string', description } }, required: ['path'] };
+        const rejection = new ToolInputValidationError(validateToolInput(schema, {}), 'task_complete', schema, {});
+        mockExecuteTool.mockReturnValue(throwError(() => rejection));
+        const { response, status, json } = makeResponse();
+
+        await executeTool(makeRequest(), response);
+
+        expect(status).toHaveBeenCalledWith(400);
+        expect(json).toHaveBeenCalledWith({ success: false, message: 'Invalid tool input', error: rejection.message });
+        expect(rejection.message).toContain('Expected schema:');
+        expect(mockLoggerError.mock.calls).toEqual([
+            ['Tool input rejected: task_complete (agent trusted-agent, channel trusted-channel): Missing required parameter: path']
+        ]);
     });
 
     it('loads the exact key-bound channel policy before execution', async () => {

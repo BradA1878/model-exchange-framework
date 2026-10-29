@@ -17,7 +17,7 @@ import {
     createMcpToolResultPayload,
     McpToolCallEventPayload
 } from '@mxf-dev/core/schemas/EventPayloadSchema';
-import { McpToolHandlers } from '@mxf-dev/sdk/handlers/McpToolHandlers';
+import { McpToolHandlers, ToolCallFailedError } from '@mxf-dev/sdk/handlers/McpToolHandlers';
 import type { IInternalChannelService } from '@mxf-dev/sdk/services/MxfService';
 
 const AGENT_ID = 'tool-call-agent';
@@ -81,8 +81,10 @@ describe('McpToolHandlers.callTool', () => {
             ));
         }));
 
-        await expect(handlers.callTool('task_complete', { summary: 'done' }, CHANNEL_ID))
-            .rejects.toThrow('not authorized');
+        const call = handlers.callTool('task_complete', { summary: 'done' }, CHANNEL_ID);
+        await expect(call).rejects.toThrow('not authorized');
+        // The server answered: the agent loop logs that at warn, since the server logged it.
+        await expect(call).rejects.toBeInstanceOf(ToolCallFailedError);
     });
 
     it("rejects a result whose content type is 'error': a 3.2.2 server's answer for a handler that threw", async () => {
@@ -93,8 +95,9 @@ describe('McpToolHandlers.callTool', () => {
             })
         ));
 
-        await expect(handlers.callTool('task_complete', { details: { tradesOpened: 0 } }, CHANNEL_ID))
-            .rejects.toThrow('Tool execution error: Task completion summary or result is required');
+        const call = handlers.callTool('task_complete', { details: { tradesOpened: 0 } }, CHANNEL_ID);
+        await expect(call).rejects.toThrow('Tool execution error: Task completion summary or result is required');
+        await expect(call).rejects.toBeInstanceOf(ToolCallFailedError);
     });
 
     it("rejects an 'error' result with structured data, keeping the structure in the message", async () => {
@@ -104,5 +107,15 @@ describe('McpToolHandlers.callTool', () => {
 
         await expect(handlers.callTool('task_complete', { details: {} }, CHANNEL_ID))
             .rejects.toThrow('"code":"INVALID_INPUT"');
+    });
+
+    it('rejects with a plain Error when the call never reaches the server', async () => {
+        const handlers = new McpToolHandlers(CHANNEL_ID, AGENT_ID, serviceAnswering(() => {
+            throw new Error('Socket is not connected');
+        }));
+
+        const call = handlers.callTool('task_complete', { summary: 'done' }, CHANNEL_ID);
+        await expect(call).rejects.toThrow('Socket is not connected');
+        await expect(call).rejects.not.toBeInstanceOf(ToolCallFailedError);
     });
 });

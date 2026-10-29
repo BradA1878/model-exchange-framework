@@ -51,6 +51,23 @@ import {
 const TOOL_REGISTRATION_TIMEOUT_MS = 30_000;
 
 /**
+ * The server answered a tool call with a failure: a TOOL_ERROR, or (from a
+ * server up to 3.2.2) a result whose content type is 'error'. The server has
+ * logged that failure itself. The SDK's own failures, such as a call that
+ * timed out or could not be sent, are plain Errors: nothing else logs them.
+ */
+export class ToolCallFailedError extends Error {
+    /** Tool the server reported as failed */
+    public readonly toolName: string;
+
+    public constructor(toolName: string, message: string) {
+        super(message);
+        this.name = 'ToolCallFailedError';
+        this.toolName = toolName;
+    }
+}
+
+/**
  * Handles MCP tool events for provider and consumer agents
  */
 export class McpToolHandlers extends McpHandler {
@@ -231,7 +248,8 @@ export class McpToolHandlers extends McpHandler {
                             // unwrapping it to its message made a rejected task_complete look
                             // like a completion.
                             if (result.type === 'error') {
-                                reject(new Error(
+                                reject(new ToolCallFailedError(
+                                    toolName,
                                     typeof result.data === 'string' ? result.data : JSON.stringify(result.data)
                                 ));
                                 return;
@@ -251,7 +269,7 @@ export class McpToolHandlers extends McpHandler {
                         cleanup();
                         
                         this.logger.debug(`Tool call error for ${requestId}: ${payload.data.error}`);
-                        reject(new Error(payload.data.error || 'Unknown tool call error'));
+                        reject(new ToolCallFailedError(toolName, payload.data.error || 'Unknown tool call error'));
                     }
                 });
                 

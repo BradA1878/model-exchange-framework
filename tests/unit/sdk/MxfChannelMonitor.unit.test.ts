@@ -394,5 +394,23 @@ describe('MxfChannelMonitor Unit Tests', () => {
             expect(() => monitor.on(Events.Task.COMPLETED, jest.fn())).not.toThrow();
             expect(monitor.getSubscriptionCount()).toBe(1);
         });
+
+        // task:cancelled crosses the server-to-agent socket like completed and
+        // failed, but was missing from the whitelist, so on() threw and a consumer
+        // could not tell a cancellation from a failure or a timeout (Sentinel).
+        it('should deliver a task cancellation for this channel', () => {
+            const monitor = new MxfChannelMonitor(TEST_CHANNEL_ID);
+            const handler = jest.fn();
+
+            const emit = (EventBus.client as unknown as { _emit: (event: string, payload: unknown) => void })._emit;
+
+            monitor.on(Events.Task.CANCELLED, handler);
+            const cancelled = { eventId: 'cancel-1', channelId: TEST_CHANNEL_ID, data: { taskId: 'task-1' } };
+            emit(Events.Task.CANCELLED, cancelled);
+            emit(Events.Task.CANCELLED, { ...cancelled, eventId: 'cancel-2', channelId: OTHER_CHANNEL_ID });
+
+            expect(handler).toHaveBeenCalledTimes(1);
+            expect(handler).toHaveBeenCalledWith(cancelled);
+        });
     });
 });
