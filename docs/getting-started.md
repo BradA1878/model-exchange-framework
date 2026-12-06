@@ -31,7 +31,7 @@ The Model Exchange Framework (MXF) is a platform for building autonomous multi-a
 
 ### Option B: Local Development
 
-- **Bun 1.1+** installed (primary runtime and package manager)
+- **Bun 1.1+** installed (primary runtime and package manager). Bun 1.4.1 or later is needed for hybrid post-quantum TLS key exchange (`X25519MLKEM768`) on outbound connections such as calls to LLM providers; older versions use classical key exchange.
 - **MongoDB** running (local or cloud instance)
 - **LLM Provider API Key(s)** (optional, for LLM-powered agents) - Choose from (mix and match):
   - [OpenRouter](https://openrouter.ai/) - Access to 200+ models

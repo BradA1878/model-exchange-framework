@@ -1,6 +1,6 @@
 # Multi-stage build for MXF Server
 # Build stage uses Bun for fast package installation
-FROM oven/bun:1.3-slim AS builder
+FROM oven/bun:1.4-slim AS builder
 
 # Install build dependencies
 RUN apt-get update && apt-get install -y python3 make g++ && rm -rf /var/lib/apt/lists/*
@@ -25,7 +25,7 @@ COPY . .
 RUN bun run build
 
 # Production stage uses Bun for consistent runtime
-FROM oven/bun:1.3-slim
+FROM oven/bun:1.4-slim
 
 # Install runtime dependencies for Puppeteer
 RUN apt-get update && apt-get install -y \
